@@ -244,10 +244,10 @@ curl --request POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -d '{
-    "model": "Pro/zai-org/GLM-4.7",
+    "model": "deepseek-ai/DeepSeek-V4-Flash",
     "messages": [
-      {"role": "system", "content": "你是一个有用的助手"},
-      {"role": "user", "content": "你好，请介绍一下你自己"}
+      {"role": "system", "content": "你是一个游戏达人。"},
+      {"role": "user", "content": "请介绍一下你自己。"}
     ]
   }'
 ```
@@ -260,48 +260,39 @@ curl --request POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -d '{
-    "model": "Pro/zai-org/GLM-4.7",
+    "model": "deepseek-ai/DeepSeek-V4-Flash",
     "messages": [
-      {"role": "system", "content": "你是一个有用的助手"},
-      {"role": "user", "content": "你好，请介绍一下你自己"}
-    ]
+      {"role": "user", "content": "Hello, please introduce yourself."}
+    ],
+    "max_tokens": 4096
   }'
 ```
 
 3. 创建嵌入请求
 
 ```bash
-curl --request POST \
-  --url https://api.siliconflow.cn/v1/embeddings \
-  --header 'Authorization: Bearer <token>' \
-  --header 'Content-Type: application/json' \
-  --data '
-{
-  "model": "BAAI/bge-large-zh-v1.5",
-  "input": "Silicon flow embedding online: fast, affordable, and high-quality embedding services. come try it out!"
-}
-'
+curl -X POST https://api.siliconflow.cn/v1/embeddings \
+  -H "Authorization: Bearer $SILICONFLOW_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Hello, world!",
+    "model": "Qwen/Qwen3-VL-Embedding-8B"
+  }'
 ```
 
 4. 创建重排序请求
 
 ```bash
-curl --request POST \
-  --url https://api.siliconflow.cn/v1/rerank \
-  --header 'Authorization: Bearer <token>' \
-  --header 'Content-Type: application/json' \
-  --data '
-{
-  "model": "BAAI/bge-reranker-v2-m3",
-  "query": "Apple",
-  "documents": [
-    "apple",
-    "banana",
-    "fruit",
-    "vegetable"
-  ]
-}
-'
+curl -X POST https://api.siliconflow.cn/v1/rerank \
+  -H "Authorization: Bearer $SILICONFLOW_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "BAAI/bge-reranker-v2-m3",
+    "query": "Apple",
+    "documents": ["apple", "banana", "fruit", "vegetable"],
+    "return_documents": true,
+    "top_n": 4
+  }'
 ```
 
 
