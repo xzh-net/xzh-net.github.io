@@ -303,3 +303,92 @@ curl --request POST \
 }
 '
 ```
+
+
+### 3.9 OpenCode / Go
+
+OpenCode 不是模型厂商，而是模型聚合订阅服务（Go 套餐）：按月付费开通后，通过统一端点调用其精选的开源/开放权重模型目录（目前 42 个模型，含 chat / decision / embedding 三类）。
+
+- API key申请地址：https://opencode.ai/console/
+- API文档地址：https://opencode.ai/zh/docs/console/api/
+- API定价信息：https://opencode.ai/docs/console/go/
+
+1. 订阅Go
+
+![](../../assets/_images/deploy/openai/go_sub.png)
+
+2. 设置apikey
+
+![](../../assets/_images/deploy/openai/go_api_keys.png)
+
+3. 管理模型
+
+![](../../assets/_images/deploy/openai/go_models.png)
+
+管理的是**控制台模型**，获取列表：
+
+```bash
+curl https://opencode.ai/console/api/v1/models \
+  -H "Authorization: Bearer $OPENCODE_API_KEY"
+```
+
+返回工作区全部可用模型（按提供商分组：`opencode`、`opencode-go` 及已连接的第三方），用于确认整体可用范围。
+
+4. 管理go模型
+
+![](../../assets/_images/deploy/openai/go_zen_models.png)
+
+管理的是 **Go 模型**，获取列表：
+
+```bash
+curl https://opencode.ai/inference/go/v1/models \
+  -H "Authorization: Bearer $OPENCODE_API_KEY"
+```
+
+仅返回 Go 套餐管理的模型（42 个），每个带 `go.monthly_usage` 字段，标明 Go / Go Plus / Go Teams 三档套餐下该模型的每月美元额度。
+
+> **总结**：两个列表的调用地址不同，不要混合调用——控制台列表只用来"看"，其中非 Go 模型需按各自来源单独开通和计费；实际发起对话请求时，只开通 Go 套餐就用 Go 列表中的模型、固定走 `https://opencode.ai/inference/go/...` 端点，模型与端点要配套使用。
+
+
+5. 创建对话请求（OpenAI）
+
+```bash
+SESSION_ID=$(uuidgen)   # 每段对话生成一个稳定 UUID，同对话内复用
+
+curl --request POST \
+  --url https://opencode.ai/inference/go/openai/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "x-opencode-session: $SESSION_ID" \
+  -H "User-Agent: my-coding-agent/1.0" \
+  -d '{
+    "model": "qwen3.8-flash",
+    "messages": [
+      {"role": "system", "content": "你是一个有用的助手"},
+      {"role": "user", "content": "你好，请介绍一下你自己"}
+    ]
+  }'
+```
+
+6. 创建对话请求（Anthropic）
+
+```bash
+curl --request POST \
+  --url https://opencode.ai/inference/go/anthropic/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "x-opencode-session: $SESSION_ID" \
+  -d '{
+    "model": "qwen3.8-flash",
+    "max_tokens": 1024,
+    "system": "你是一个游戏达人",
+    "messages": [
+      {"role": "user", "content": "你好，请介绍一下你自己"}
+    ]
+  }'
+```
+
+> Anthropic 格式要求 `max_tokens` 必填，系统提示词使用顶层 `system` 字段而非 messages 中的 system 角色；认证与 OpenAI 格式一致，只用 `Authorization: Bearer`（官方文档：https://opencode.ai/zh/docs/console/api/inference/#anthropic-messages ）。
+
+
+> **与主流厂商 API 的唯一协议差异**：请求必须携带 `x-opencode-session` 请求头（每段对话一个稳定的 UUID，同对话内保持不变），缺失会返回 `400 MissingSessionID`。原因：订阅制额度按会话归集、提示词缓存需要会话粘性路由。embedding / decisions 端点不需要该头。
