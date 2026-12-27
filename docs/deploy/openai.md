@@ -17,63 +17,244 @@ OpenAI亲手打开了潘多拉的盒子，然后花十年时间，试图成为�
 
 ## 2. 核心角色及对话流程示例
 
-**四大核心角色**
+### 2.1 四大核心角色
 
-| 角色          | 发送者      | 用途                                              | 必需性           | 典型内容格式   |
-| :------------ | :---------- | :------------------------------------------------ | :--------------- | :------------- |
-| **system**    | 开发者/用户 | 设定AI的长期身份、行为准则、上下文规则            | 可选但推荐       | 纯文本         |
-| **user**      | 最终用户    | 用户的问题、指令、请求                            | 必需             | 纯文本         |
-| **assistant** | AI模型      | 1. 直接回答 2. 请求工具调用 3. 基于工具结果的回答 | 多轮对话中必需   | 见示例 |
-| **tool**      | 外部系统    | 工具/函数的执行结果                               | 工具调用场景必需 | JSON字符串     |
+| 角色 | 发送者 | 用途 | 必需性 | 典型内容格式 | 在本实例中的体现 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **system** | 开发者/用户 | 设定AI的长期身份、行为准则、上下文规则 | 可选但推荐 | 纯文本 | **本示例未使用**（请求体只有 `model`/`tools`/`messages` 三层）——正好印证"可选" |
+| **user** | 最终用户 | 用户的问题、指令、请求 | 必需 | 纯文本 | 全程只有 **1 条**：「用 Python 抓取百度搜索"旅行包"的第一篇文章，给出标题和链接」，28 轮中永不改动 |
+| **assistant** | AI模型 | 1. 直接回答 2. 请求工具调用 3. 基于工具结果的回答 | 多轮对话中必需 | 见示例 | 出现 **28 次**：前 27 次带 `tool_calls`（`content` 为空），第 28 次纯文本收口（`finish_reason="stop"`） |
+| **tool** | 外部系统（本地程序） | 工具/函数的执行结果 | 工具调用场景必需 | JSON 字符串（本例为 stdout/stderr 文本） | 回填 **27 条**，其中 6 条尾部带 `[stderr]` 崩溃堆栈（模型的自纠信号） |
 
 
-**对话流程示例数据**
+### 2.2 对话流程示例：一次完整 28 轮交互
+
+**步骤 1｜第一次请求 —— 入参：构造 `user` + 完整请求；出参：`assistant` 返回（第一次 tool_calls）**
+
+**入参 ①｜构造 `user` 消息（你自己拼的，messages 的起点）**
 
 ```json
+[
+  {
+    "role": "user",
+    "content": "用 Python 抓取百度搜索\"旅行包\"的第一篇文章，给出标题和链接"
+  }
+]
+```
+
+**入参 ②｜完整请求（4 个请求头 + body 三个顶层字段，把上面的 messages 放进去）**
+
+```jsonc
+POST https://opencode.ai/inference/go/openai/v1/chat/completions
+Authorization: Bearer $OPENCODE_API_KEY        // ← 认证
+x-opencode-session: <稳定 UUID>                // ← 会话粘性，缺失 → 400 MissingSessionID
+Content-Type: application/json
+User-Agent: my-coding-agent/1.0
 {
-	// 1. 系统设定
-	{
-		"role": "system",
-		"content": "你是天气助手，可根据需要调用get_weather工具。"
-	},
-
-	// 2. 用户提问  
-	{
-		"role": "user",
-		"content": "北京今天的天气怎么样？"
-	},
-
-	// 3. 模型决定调用工具
-	{
-		role: "assistant",
-		content: null, // ← 必须为null
-		tool_calls: [{
-			id: "call_123",
-			type: "function",
-			function: {
-				name: "get_weather",
-				arguments: "{\"city\":\"北京\"}" // ← JSON字符串
-			}
-		}]
-	},
-
-	// 4. 执行工具，得到结果，以tool消息的形式发送给AI（作为下一次请求的一部分）
-	{
-		role: "tool",
-		tool_call_id: "call_123", // ← 匹配上面的id
-		name: "get_weather",
-		content: "{\"weather\":\"晴\",\"temperature\":\"25°C\"}"
-	},
-
-	// 5. 模型阅读工具结果，给出最终回答
-	{
-		role: "assistant",
-		content: "北京天气晴朗，气温25°C。" // ← 正常文本，无tool_calls
-	}
+  "model": "qwen3.8-flash",                   // ← 顶层字段①：用哪个模型
+  "tools": [                                   // ← 顶层字段②：工具说明书（可省略）
+    {
+      "type": "function",
+      "function": {
+        "name": "run_python",
+        "description": "执行 Python 3 代码，返回 stdout 和 stderr。输出截断到 4000 字符。",
+        "parameters": {                        // ← 工具入参的 JSON Schema（模型理解工具的唯一依据）
+          "type": "object",
+          "properties": {
+            "code": { "type": "string", "description": "要执行的完整 Python 代码" }
+          },
+          "required": ["code"]
+        }
+      }
+    }
+  ],
+  "messages": [                                // ← 顶层字段③：入参①构造的数组原样放进来
+    { "role": "user", "content": "用 Python 抓取百度搜索\"旅行包\"的第一篇文章，给出标题和链接" }
+  ]
 }
 ```
 
-**MCP**
+出参（角色：**assistant**，`finish_reason="tool_calls"`）：
+
+```jsonc
+{
+  "id": "chatcmpl-02da478f-74d5-43a7-b5dd-8ae4d03b4393",
+  "object": "chat.completion",
+  "created": 1798360603,
+  "model": "qwen3.8-flash",
+  "choices": [{
+    "index": 0,
+    "finish_reason": "tool_calls",          // ← 红绿灯：还有工具要执行，循环继续
+    "logprobs": null,
+    "message": {
+      "role": "assistant",
+      "content": "",                        // ← 空字符串（不是 null），模型这轮只调工具不说话
+      "reasoning_content": "The user wants me to use Python to scrape Baidu search results...",
+      "tool_calls": [{
+        "index": 0,
+        "id": "call_ae76ece2dedb4055870849e2",   // ← 回填时必须一一配对的 id
+        "type": "function",
+        "function": {
+          "name": "run_python",
+          "arguments": "{\"code\": \"\\nimport requests\\nfrom bs4 import BeautifulSoup\\n...（完整约 1300 字符，此处省略）\"}"
+                              // ← arguments 是 JSON 字符串，必须 json.loads 才得到 {"code": ...}
+        }
+      }]
+    }
+  }],
+  "usage": { "prompt_tokens": 361, "completion_tokens": 502, "total_tokens": 863, "cost": 0 }
+}
+```
+
+**步骤 2｜本地执行 → 回填 —— 入参：解析 arguments + 真执行；出参：`tool` 消息（纯本地，不发请求）**
+
+入参（两步）：
+
+```python
+args   = json.loads(tc["function"]["arguments"])   # ① arguments 字符串 → {"code": "..."}
+output = run_python(args["code"])                  # ② subprocess 真执行（30s 超时，截断 4000 字符）
+```
+
+出参（追加进 messages 的第 3 条，完整三字段）：
+
+```json
+{
+  "role": "tool",
+  "tool_call_id": "call_ae76ece2dedb4055870849e2",   // ← 与步骤 1 的 tool_calls[].id 一一配对
+  "content": "���ҵ� 4 �����\n����: ...\n链接: http://www.baidu.com/link?url=Sq2U9..."
+}
+```
+
+> 上例 `content` 里 `���ҵ�` 这样的**乱码**是真实现象：工具输出是 UTF-8，Windows 终端按 GBK 解码，中文全变成了乱码（`���ҵ� 4 �����` 实为"共找到 4 条结果"）。**模型看到的正是这堆乱码**——它下一轮立刻主动修改了编码方案（见步骤 3 的 `reasoning_content`）。
+>
+> OpenAI 格式**没有 `is_error` 字段**（那是 Anthropic 的写法）：执行失败时把 `[stderr] + Traceback...` 直接拼进 `content` 即可——本例 6 次失败全靠它触发模型自纠。
+
+**步骤 3｜第二次请求 —— 入参：3 条 messages 的完整请求；出参：`assistant` 返回（第二次 tool_calls）**
+
+完整入参（请求头与步骤 1 完全相同；`model`/`tools` 每轮必带、同步骤 1）：
+
+```jsonc
+{
+  "model": "qwen3.8-flash",
+  "tools": [ /* 与步骤 1 完全相同，每轮都要带 */ ],
+  "messages": [
+    // [0] user：原话，28 轮永不改动
+    { "role": "user", "content": "用 Python 抓取百度搜索\"旅行包\"的第一篇文章，给出标题和链接" },
+
+    // [1] assistant：上一轮返回【原样回传】——content / reasoning_content / tool_calls 一字不动
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The user wants me to use Python to scrape Baidu search results...",
+      "tool_calls": [{
+        "index": 0,
+        "id": "call_ae76ece2dedb4055870849e2",
+        "type": "function",
+        "function": { "name": "run_python", "arguments": "{\"code\": \"...\"}" }   // ← 原文
+      }]
+    },
+
+    // [2] tool：步骤 2 刚回填的执行结果（内容即步骤 2 中的乱码输出，原文略）
+    { "role": "tool",
+      "tool_call_id": "call_ae76ece2dedb4055870849e2",
+      "content": "（步骤 2 回填的乱码输出，原文略）" }
+  ]
+}
+```
+
+出参（角色：**assistant**，仍是 `tool_calls`——模型看到上一轮乱码，这轮主动换编码方案）：
+
+```jsonc
+{
+  "id": "chatcmpl-aec2066c-a2f9-4bea-bbc1-7206cc4306b9",
+  "choices": [{
+    "finish_reason": "tool_calls",              // ← 还没完，循环继续
+    "message": {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The output seems to have encoding issues. Let me fix the encoding and try again...",
+      "tool_calls": [{
+        "index": 0,
+        "id": "call_de75254b7bea43cd9c3a3a5e",   // ← 新 id，下一轮用它配对
+        "type": "function",
+        "function": {
+          "name": "run_python",
+          "arguments": "{\"code\": \"...resp.encoding = resp.apparent_encoding...\"}"
+        }
+      }]
+    }
+  }],
+  "usage": { "prompt_tokens": 1015, "completion_tokens": 431, "total_tokens": 1446, "cost": 0 }
+}
+```
+
+> `prompt_tokens` 从 361 → 1015：**messages 变长，每轮入参都更贵**，这是循环的代价。
+
+**步骤 4｜第 2–27 轮的往返：重复「步骤 2 + 步骤 3」（省略）**
+
+入参 = 同步骤 3 的完整请求（`model`/`tools` 不变，messages 每轮变长）；出参 = 同步骤 3 的 `tool_calls`（直到第 28 轮变为 `stop`）。结构与上文完全相同，每轮固定新增 1 条 `assistant` + 1 条 `tool`：
+
+| 轮次 | messages 数 | finish_reason | 这段发生了什么 |
+|---|---|---|---|
+| 1 | 1 | tool_calls | 首次抓取（步骤 1 已展开） |
+| 2 | 3 | tool_calls | 修编码（步骤 3 已展开） |
+| 3–9 | 5–17 | tool_calls | 页面结构探测、编码检测、结果首次存盘 |
+| 10–20 | 19–39 | tool_calls | 撞验证码 → Session+Cookie 方案、文件接力 |
+| 21–27 | 41–53 | tool_calls | hex 绕开控制台乱码、广告分类核对、落盘 |
+| **28** | **55** | **stop** | 收口（步骤 5 展开） |
+
+**步骤 5｜第 28 轮 —— 入参：55 条 messages 的完整请求；出参：`assistant` 最终答案（循环终止）**
+
+完整入参（请求头与步骤 1 完全相同）：messages 已有 **55 条**（结构示意，中间省略）：
+
+```jsonc
+{
+  "model": "qwen3.8-flash",
+  "tools": [ /* 同前，每轮必带 */ ],
+  "messages": [
+    { "role": "user", "content": "用 Python 抓取百度搜索..." },
+    // [1..54] assistant×27 + tool×27 交替累积（前 27 轮的全部历史，assistant 全部原样回传）
+    { "role": "assistant", "content": "", "tool_calls": [ /* 第 27 轮的调用 */ ] },          // [53]
+    { "role": "tool", "tool_call_id": "call_...", "content": "Done! Results saved to FINAL_OUTPUT.txt..." }  // [54]
+  ]
+}
+```
+
+出参（角色：**assistant**，`finish_reason="stop"`，**message 里没有 `tool_calls` 字段**）：
+
+```jsonc
+{
+  "id": "chatcmpl-75993d61-1fae-43cc-81fa-252b7f3d9e9e",
+  "choices": [{
+    "finish_reason": "stop",               // ← 红绿灯变红：没要工具 → 程序退出循环
+    "message": {
+      "role": "assistant",
+      "content": "根据 Python 抓取结果，以下是最终输出：\n\n## 🔍 百度搜索「旅行包」— 第一条文章结果\n\n| **标题** | 旅行包(为旅行或者旅游而准备的箱包) - 百度百科 |\n| **真实 URL** | https://baike.baidu.com/item/旅行包/9485015 |...",
+                          // ← 最终答案直接交给用户
+      "reasoning_content": "I think I have all the info needed. Let me present the answer cleanly."
+                          // ← 停止的决策原文：模型判断信息已足够
+    }
+  }],
+  "usage": { "prompt_tokens": 27501, "completion_tokens": 1021, "total_tokens": 28522,
+             "prompt_tokens_details": { "cached_tokens": 25600 }, "cost": 0 }
+}
+```
+
+客户端只需一行判定即结束：`if finish_reason != "tool_calls": print(content); break` —— 28 轮交互到此收口。
+
+**全流程小结：消息 ↔ 角色 ↔ 产生者/消费者**
+
+| 步骤 | 消息 | 角色 | 谁产生 | 谁消费 | 本例数量 |
+|---|---|---|---|---|---|
+| 1 | 用户问题 | `user` | 客户端构造 | 模型 | 1 条 |
+| 1/3/4 | 带 `tool_calls` 的返回 | `assistant` | 模型 | 客户端（触发本地执行） | 27 次 |
+| 2/4 | 工具执行结果 | `tool` | 客户端回填 | 模型（下一轮决策依据） | 27 条 |
+| 5 | 最终答案 | `assistant` | 模型 | 客户端（交给用户） | 1 次 |
+| 全程 | 系统设定 | `system` | —（本例未使用） | — | 0 条 |
+
+**贯穿全程的三个不变量**：① `messages` 只增不改，助手历史（含 `reasoning_content`、`tool_calls`）必须原样回传；② `tool_calls[].id` ↔ `tool_call_id` 一一配对；③ 循环方向只看 `finish_reason`——`"tool_calls"` 继续，`"stop"` 退出。
+
+### 2.3 MCP
 
 MCP 是 Anthropic 公司推出的 "模型上下文协议"（Model Context Protocol），定义了大语言模型（LLM）与外部世界连接的开放标准，是构建在模型原生 tools（Function Calling）能力之上的一层编排与抽象层。
 
