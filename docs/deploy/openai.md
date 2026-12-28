@@ -564,3 +564,114 @@ curl --request POST \
 ```
 
 > Anthropic 格式要求 `max_tokens` 必填，系统提示词使用顶层 `system` 字段而非 messages 中的 system 角色；认证与 OpenAI 格式一致，只用 `Authorization: Bearer`（官方文档：https://opencode.ai/zh/docs/console/api/inference/#anthropic-messages ）。
+
+## 4. 护栏
+
+前几章完成了"能调用"——第 2 章用 28 轮跑通了一次完整对话。但真实调用会遇到各种失控：轮次停不下来、上下文越滚越大、工具输出无界、危险操作直接放行。本章在自己调用模型的基础上，逐类补充护栏，让调用更安全、更可控。
+
+### 4.1 循环护栏 —— 轮次与预算
+
+**场景**：开放式任务会让模型连续几十轮调用工具，而每轮请求都要携带全部历史，prompt 逐轮膨胀——**单轮请求成本线性上升**（第 50 轮要把前 49 轮累积的近 100 条消息原样重发），**任务全程累计成本近似平方级**；任务跑偏、或模型卡在自我纠结（反复改同一段代码）时，没有刹车的循环会无限烧下去，且没有任何花费上限。
+
+**办法**：设置 `MAX_ROUNDS` —— 带工具循环的最大轮数；可再叠加**累计 token 预算**（`BUDGET_TOKENS`）或**墙钟超时**——轮次管次数、预算管钱，累计超限同样触发收尾。
+
+**目的**：停止带工具循环 → 优雅收尾（追加禁止调用的指令 + `tool_choice="none"`，让模型基于已有信息总结）。
+
+**代码实例**：
+
+```python
+MAX_ROUNDS = 10          # 阈值：带工具循环的最大轮数（收尾为额外 1 次，实际最多 MAX_ROUNDS + 1 次请求）
+BUDGET_TOKENS = 200000   # 可选阈值：累计 token 预算——轮次管次数，预算管钱
+
+finished = False         # 区分"正常收口"与"被轮次闸拦下"
+
+for round_no in range(1, MAX_ROUNDS + 1):
+    # ……组请求 → 发请求 → 解析 finish_reason → 执行工具 → 回填……
+    if finish != "tool_calls":
+        finished = True        # 模型自然说完，正常收口
+        break
+    if used_tokens > BUDGET_TOKENS:   # 预算闸：累计超限同样收口
+        finished = True
+        break
+
+if not finished:               # 触发动作：被轮次闸拦下 → 优雅收尾
+    messages = guard_context(messages)   # 收尾前同样做上下文体检（此刻往往是上下文最长点）
+    messages.append({"role": "user",
+                     "content": "已达轮次上限，工具已停用。请基于已有信息直接给出总结回答，不要调用任何工具。"})
+    resp = requests.post(API_URL, headers={...},
+                         json={"model": MODEL, "tools": TOOLS,
+                               "tool_choice": "none", "messages": messages})
+```
+
+**说明**：
+
+1. **收尾要"指令 + `tool_choice="none"`"双保险**：只去掉 `tools` 不够——历史里残留的工具调用消息会诱导模型延续工具语境，本端点实测返回 `finish_reason=tool_calls` 和空 `content`；`none` 在协议层禁止，指令在语义层禁止。另外 `tool_choice` 必须与 `tools` **同时出现**——孤立的 `tool_choice` 部分网关会直接报错，这就是收尾请求仍带着 `tools` 的原因。
+2. **软熔断而不是硬熔断**：到限后仍放行**一次有界的收尾调用**，把半成品兑换成交付物（已完成什么 / 还缺什么 / 下一步），多一次调用的成本远小于任务报废。
+
+### 4.2 上下文护栏 —— 截断与裁剪
+
+**场景**：工具可能返回几十万字符（整页 HTML、大文件），全量回填会撑爆上下文；对话历史只增不减，长任务必然撞上上下文窗口——轻则请求报错被拒，重则早期历史被静默挤掉、模型"失忆"；截断时如果不告知，模型会以为拿到了全部输出，基于残缺信息编造。（与第 2 章不变量①的边界：**"不改"仍然成立**——裁剪不改写任何保留消息的内容、不打乱顺序与配对；突破的是"只增"——它是**超限后的受控降级例外**，且成对整单元丢弃，因此不破坏不变量②。）
+
+**办法**：设置 `TRUNCATE`（单条输出截断上限）和 `CONTEXT_CHAR_LIMIT`（messages 总字符阈值）。
+
+**目的**：超长输出截断并打标记告知真实长度；每次请求前体检，超限按**单元**裁剪旧历史——保留首单元（用户原始需求）和最近 N 个单元。
+
+**代码实例**：
+
+```python
+TRUNCATE = 4000                # 单条输出截断上限（字符）
+CONTEXT_CHAR_LIMIT = 20000     # 字符是近似口径（中文≈1 字 1 token、英文≈4 字符 1 token，且含结构开销，偏保守）
+                               # 阈值 ≈ 窗口 × 60% − 输出预留；生产上用 tokenizer 精算替代 len(str(m))
+KEEP_UNITS = 4                 # 超限后保留：首单元 + 最近 N 个单元
+
+# 防线①：截断透明化（工具执行处）
+if len(out) > TRUNCATE:
+    out = out[:TRUNCATE] + f"\n...[输出已截断：共 {len(out)} 字符，仅显示前 {TRUNCATE} 字符]"
+
+def message_units(messages):
+    """单元 = assistant(tool_calls) 开启 + 其后连续的 tool 回填（并行多条 tool 整体并入）；
+    开头连续的 system / user 前缀强制并入首单元，保证目标消息永不被裁。"""
+    units, cur = [], []
+    for m in messages:
+        if (m["role"] == "tool" and cur
+                and cur[0].get("role") == "assistant" and cur[0].get("tool_calls")):
+            cur.append(m)                      # 并行工具调用也整体并入，不拆散
+            continue
+        if cur:
+            units.append(cur)
+        cur = [m]
+    if cur:
+        units.append(cur)
+    i = 1                                      # 前缀合并：system / user 不会被裁掉
+    while i < len(units) and all(x["role"] in ("system", "user") for x in units[i]):
+        units[0] = units[0] + units[i]
+        i += 1
+    return units
+
+def guard_context(messages):
+    total = sum(len(str(m)) for m in messages)
+    if total <= CONTEXT_CHAR_LIMIT:
+        return messages
+    units = message_units(messages)
+    keep, trimmed = KEEP_UNITS, [units[0]]
+    while keep >= 1:                           # 复检：裁完仍超限就继续收紧保留窗口
+        cand = [units[0]] + [u for u in units[-keep:] if u is not units[0]]
+        if sum(len(str(m)) for u in cand for m in u) <= CONTEXT_CHAR_LIMIT:
+            trimmed = cand
+            break
+        keep -= 1
+    kept = [m for u in trimmed for m in u]
+    if len(kept) < len(messages):              # 已省略占位：与截断标记同一原则
+        head, rest = trimmed[0], [m for u in trimmed[1:] for m in u]
+        kept = head + [{"role": "user",
+                        "content": f"[上下文护栏：中间 {len(messages) - len(kept)} 条旧消息已省略]"}] + rest
+    return kept
+```
+
+**说明**：
+
+1. **截断必须带标记**：无声截断会让模型把片段当成全部、基于残缺信息编造；追加 `[输出已截断：共 X 字符]` 后，"信息被切掉"变成模型可感知的边界——模型知道下面还有，才会主动改进取数策略，而不是硬啃截断后的片段。
+2. **裁剪按单元不按条，且要复检**：`assistant(tool_calls)` 和它的 `tool` 回填必须同进同出（含一个 assistant 并行调多个工具的情形），拆散会留下孤儿 tool 消息、破坏 id 配对（**不变量②**）——`message_units` 把配对绑成整体再丢弃，**配对完整性优先于压缩率**；system / user 前缀并入首单元永远保留。一次裁完必须**复检**是否达标，不达标继续收紧保留窗口——裁到极限（只剩首单元）仍超限时，说明阈值小于单个单元峰值（参数不自洽），裁剪已无能为力，需摘要压缩或报错接手。
+3. **裁剪会打断提示词缓存**：缓存按**前缀**命中，从中间删单元后，后续请求的前缀与已缓存前缀分叉，命中率断崖下跌，实际成本可能不降反升。因此手段有优先级：先靠防线①（输出截断）、分页取数、大结果落盘只回引用路径来控长度；**"删中间历史"是最后手段**——且要一次删够、留足余量，避免每轮在阈值附近反复触发裁剪、缓存连续失效。
+
+<!-- 后续新增参数追加于此 -->
