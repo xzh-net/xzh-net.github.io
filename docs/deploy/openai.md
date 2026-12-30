@@ -674,4 +674,47 @@ def guard_context(messages):
 2. **裁剪按单元不按条，且要复检**：`assistant(tool_calls)` 和它的 `tool` 回填必须同进同出（含一个 assistant 并行调多个工具的情形），拆散会留下孤儿 tool 消息、破坏 id 配对（**不变量②**）——`message_units` 把配对绑成整体再丢弃，**配对完整性优先于压缩率**；system / user 前缀并入首单元永远保留。一次裁完必须**复检**是否达标，不达标继续收紧保留窗口——裁到极限（只剩首单元）仍超限时，说明阈值小于单个单元峰值（参数不自洽），裁剪已无能为力，需摘要压缩或报错接手。
 3. **裁剪会打断提示词缓存**：缓存按**前缀**命中，从中间删单元后，后续请求的前缀与已缓存前缀分叉，命中率断崖下跌，实际成本可能不降反升。因此手段有优先级：先靠防线①（输出截断）、分页取数、大结果落盘只回引用路径来控长度；**"删中间历史"是最后手段**——且要一次删够、留足余量，避免每轮在阈值附近反复触发裁剪、缓存连续失效。
 
+### 4.3 请求护栏 —— 超时与重试
+
+**场景**：网络请求天然不可靠——超时、连接被重置、网关 5xx、限流 429 随时可能发生。循环里一次瞬时故障如果直接崩掉，整个任务报废、前面所有轮次的投入全损；而盲目密集重试，又会在服务端故障时落井下石、放大故障。
+
+**办法**：设置 `HTTP_TIMEOUT`（单次请求超时）、`MAX_RETRY`（最大重试次数）和 `BACKOFF_BASE`（退避基数，等待时间指数增长）。
+
+**目的**：瞬时故障（超时 / 连接错误 / 429 / 5xx）自动退避重试、恢复服务后继续；不可重试的错误（其余 4xx）立即失败、不浪费重试额度；重试耗尽后明确上抛，交给上层决策。
+
+**代码实例**：
+
+```python
+HTTP_TIMEOUT = 60          # 单次 HTTP 请求超时（秒）
+MAX_RETRY = 3              # 瞬时故障最大重试次数
+BACKOFF_BASE = 1.0         # 退避基数（秒）：1 → 2 → 4 指数增长
+
+def post_with_retry(payload):
+    err = ""
+    for attempt in range(1, MAX_RETRY + 1):
+        try:
+            resp = requests.post(API_URL, headers=headers, json=payload,
+                                 timeout=HTTP_TIMEOUT)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            err = f"{type(e).__name__}"           # 网络层故障：可重试
+        else:
+            if resp.status_code < 400:
+                return resp                       # 成功，直接返回
+            if resp.status_code == 429 or resp.status_code >= 500:
+                err = f"HTTP {resp.status_code}"  # 限流 / 服务端故障：可重试
+            else:
+                resp.raise_for_status()           # 其余 4xx：请求本身有问题，立即失败
+        if attempt < MAX_RETRY:
+            wait = BACKOFF_BASE * (2 ** (attempt - 1))
+            print(f"  [护栏③] 第 {attempt} 次失败（{err}），退避 {wait:g}s 后重试")
+            time.sleep(wait)
+    raise RuntimeError(f"请求失败，已重试 {MAX_RETRY} 次：{err}")
+```
+
+**说明**：
+
+1. **必须区分"可重试"与"不可重试"**：超时、连接错误、429、5xx 是瞬时故障，重试有意义；其余 4xx（400 参数错、401 密钥失效、403 无权限）是**请求本身的问题**——重试一百次结果也一样，还白白消耗重试额度，所以立即 `raise`。实测：密钥过期返回 401，护栏在第 1 次尝试内直接失败、0 次重试。
+2. **指数退避而不是固定间隔**：等待 1s → 2s → 4s 逐次翻倍——服务端故障时密集重试等于落井下石（放大对方压力，也放大自己的失败率）；退避给故障恢复留出时间，让重试节奏迅速稀释。（更完备的实现还会叠加随机抖动，避免多个客户端同时重试形成同步踩踏。）
+3. **耗尽后明确上抛**：`RuntimeError` 带着"重试了几次、最后一次是什么错"抛给上层——循环护栏的收尾逻辑或人可以据此决策，而不是静默卡死。
+
 <!-- 后续新增参数追加于此 -->
