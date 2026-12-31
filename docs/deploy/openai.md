@@ -571,65 +571,105 @@ curl --request POST \
 
 ### 4.1 循环护栏 —— 轮次与预算
 
-**场景**：开放式任务会让模型连续几十轮调用工具，而每轮请求都要携带全部历史，prompt 逐轮膨胀——**单轮请求成本线性上升**（第 50 轮要把前 49 轮累积的近 100 条消息原样重发），**任务全程累计成本近似平方级**；任务跑偏、或模型卡在自我纠结（反复改同一段代码）时，没有刹车的循环会无限烧下去，且没有任何花费上限。
+**场景**：一个开放式任务，模型可能连着几十轮调工具。每轮请求都要把历史全部带上，prompt 一轮比一轮大——单轮成本线性上涨（第 50 轮要把前 49 轮攒下的近 100 条消息原样重发），整个任务算下来接近平方级。更麻烦的是跑偏和钻牛角尖：任务方向错了还在埋头跑，或者同一段代码改了又改。这两种情况都没人踩刹车，钱就这么一直烧。
 
-**办法**：设置 `MAX_ROUNDS` —— 带工具循环的最大轮数；可再叠加**累计 token 预算**（`BUDGET_TOKENS`）或**墙钟超时**——轮次管次数、预算管钱，累计超限同样触发收尾。
+**办法**：配一个 `steps`，限制模型最多走多少步（步数包含最后的收尾步，所以带工具的轮次最多 `steps - 1`）。再配两道闸：`BUDGET_TOKENS` 管钱，累计花到 20 万 token 收尾；`deadline` 管时间，单任务超过 600 秒收尾。三道闸谁先到，都走同一个收尾动作。
 
-**目的**：停止带工具循环 → 优雅收尾（追加禁止调用的指令 + `tool_choice="none"`，让模型基于已有信息总结）。
+**目的**：到线就停，但停得体面。照 OpenCode 的做法，最后一步把工具收走，让模型基于已有信息写总结；我们在这之上多加了一层保险——禁止指令加 `tool_choice="none"`，为什么光收走工具不够，说明 1 里有实测记录。
 
 **代码实例**：
 
 ```python
-MAX_ROUNDS = 10          # 阈值：带工具循环的最大轮数（收尾为额外 1 次，实际最多 MAX_ROUNDS + 1 次请求）
-BUDGET_TOKENS = 200000   # 可选阈值：累计 token 预算——轮次管次数，预算管钱
+steps = 50                 # 最多走 50 步；配了才有闸，不配就没有（OpenCode 默认不配，
+                           # 本地实测长任务一直跑不中断，靠自动压缩续命）
+BUDGET_TOKENS = 200000     # 累计 20 万 token 就收尾——任务级预算，业界常见做法
+                           # （Claude Agent SDK 有现成的 max_budget_usd）
+deadline = time.time() + 600   # 单任务最长 600 秒，到点收尾
 
-finished = False         # 区分"正常收口"与"被轮次闸拦下"
+for round_no in range(1, steps + 1):
+    need_wrapup = ((round_no == steps)               # 步数走完（收尾占最后一步，最多请求 steps 次）
+                   or (used_tokens > BUDGET_TOKENS)   # 钱花完
+                   or (time.time() > deadline))       # 时间到
 
-for round_no in range(1, MAX_ROUNDS + 1):
-    # ……组请求 → 发请求 → 解析 finish_reason → 执行工具 → 回填……
+    if need_wrapup:
+        # 收尾：照 OpenCode 的语义，最后一步收走工具、要文字总结
+        messages = guard_context(messages)          # 收尾前先过一遍上下文体检
+        messages.append({"role": "user",
+                         "content": "已达处理上限（步骤/预算/时长），工具已停用。请基于已有信息直接给出总结回答，不要调用任何工具。"})
+        resp = post_with_retry({"model": MODEL, "tools": TOOLS,
+                                "tool_choice": "none", "messages": messages})
+        print("----- 收尾总结 -----")
+        print(resp.json()["choices"][0]["message"]["content"])
+        break
+
+    resp = post_with_retry({"model": MODEL, "tools": TOOLS, "messages": messages})
+    finish = resp.json()["choices"][0]["finish_reason"]
     if finish != "tool_calls":
-        finished = True        # 模型自然说完，正常收口
-        break
-    if used_tokens > BUDGET_TOKENS:   # 预算闸：累计超限同样收口
-        finished = True
+        print("----- 最终回答 -----")               # 模型自己说完了，正常结束
+        print(resp.json()["choices"][0]["message"]["content"])
         break
 
-if not finished:               # 触发动作：被轮次闸拦下 → 优雅收尾
-    messages = guard_context(messages)   # 收尾前同样做上下文体检（此刻往往是上下文最长点）
-    messages.append({"role": "user",
-                     "content": "已达轮次上限，工具已停用。请基于已有信息直接给出总结回答，不要调用任何工具。"})
-    resp = requests.post(API_URL, headers={...},
-                         json={"model": MODEL, "tools": TOOLS,
-                               "tool_choice": "none", "messages": messages})
+    # ……执行 tool_calls → 累加 usage → 回填 tool 消息 → 上下文体检……
 ```
 
 **说明**：
 
-1. **收尾要"指令 + `tool_choice="none"`"双保险**：只去掉 `tools` 不够——历史里残留的工具调用消息会诱导模型延续工具语境，本端点实测返回 `finish_reason=tool_calls` 和空 `content`；`none` 在协议层禁止，指令在语义层禁止。另外 `tool_choice` 必须与 `tools` **同时出现**——孤立的 `tool_choice` 部分网关会直接报错，这就是收尾请求仍带着 `tools` 的原因。
-2. **软熔断而不是硬熔断**：到限后仍放行**一次有界的收尾调用**，把半成品兑换成交付物（已完成什么 / 还缺什么 / 下一步），多一次调用的成本远小于任务报废。
+1. **光移除 `tools` 不够**。OpenCode 文档写的是"最后一步移除工具、让模型用文字总结"，但照着做会翻车——历史里残留的工具调用消息还在影响模型，它照样返回 `finish_reason="tool_calls"`，正文反而是空的。所以再加一道 `tool_choice="none"`：指令是在话术上让它收手，`none` 是在协议上把调用的路堵死。也因为 `none` 必须和 `tools` 一起传（单独传 `tool_choice`，有的网关直接报错），收尾请求里仍然带着 `tools`。
+2. **步数按"一句话"计**（配置了 `steps` 才有这条规则；不配置就没闸）。`steps` 管的是一次提问的处理过程，用户发新消息，额度就重新算——熔断烧的是这一轮，不堵用户的嘴。
+3. **到限不直接掐死**。给最后一次请求，去掉工具，让模型把干到一半的活交代清楚：完成到哪、还缺什么、下一步怎么办。一次请求的成本，换整个任务不报废，这笔账很划算。顺带一提，OpenCode 社区有提案想让用户批准后原地续步（issue #32561），还没合入，目前就是靠新消息重置。
 
 ### 4.2 上下文护栏 —— 截断与裁剪
 
-**场景**：工具可能返回几十万字符（整页 HTML、大文件），全量回填会撑爆上下文；对话历史只增不减，长任务必然撞上上下文窗口——轻则请求报错被拒，重则早期历史被静默挤掉、模型"失忆"；截断时如果不告知，模型会以为拿到了全部输出，基于残缺信息编造。（与第 2 章不变量①的边界：**"不改"仍然成立**——裁剪不改写任何保留消息的内容、不打乱顺序与配对；突破的是"只增"——它是**超限后的受控降级例外**，且成对整单元丢弃，因此不破坏不变量②。）
+**场景**：工具一抬手就可能吐几十万字符（整页 HTML、大文件），全塞进 messages 直接撑爆上下文；对话历史只增不减，长任务迟早撞窗口——轻的请求被拒，重的早期历史被悄悄挤掉，模型转头就"失忆"。截断也一样，切了不吭声，模型会把剩下的片段当成全部，开始编。（跟第 2 章不变量①的关系：单条消息内容照样不改、顺序配对照样不乱，突破的只是"只增"——超限时把中间旧单元成对丢掉，是有控制的降级，不变量②的配对不受影响。）
 
-**办法**：设置 `TRUNCATE`（单条输出截断上限）和 `CONTEXT_CHAR_LIMIT`（messages 总字符阈值）。
+**办法**：配三个数——`TRUNCATE` 管单条，`CONTEXT_CHAR_LIMIT` 管总量，`WINDOW_TOKENS` 管硬线。处理动作分五层，按成本从低到高排：
 
-**目的**：超长输出截断并打标记告知真实长度；每次请求前体检，超限按**单元**裁剪旧历史——保留首单元（用户原始需求）和最近 N 个单元。
+上下文护栏的完整动作阶梯（五层全部实现，4、5 对齐 OpenCode compaction 官方行为）：
+
+| 层 | 动作 | 性质 | 谁执行 | 成本 | 状态 |
+|---|---|---|---|---|---|
+| 1 | **单条截断 + 标记** | 机械、确定性 | 程序 | 免费 | ✅ 已实现 |
+| 2 | **总量裁剪**（成对/单元，留首+最近） | 机械、确定性 | 程序 | 免费 | ✅ 已实现 |
+| 3 | **外置引用**（大内容落盘，消息里只留路径） | 机械、确定性 | 程序 | 免费 | ✅ 已实现 |
+| 4 | **摘要压缩**（超线时调模型改写历史） | 语义、需调 LLM | 模型 | 花钱 | ✅ 已实现 |
+| 5 | **硬线拒绝**（仍超窗口 → 明确报错，不发废请求） | 机械、确定性 | 程序 | 免费 | ✅ 已实现 |
+
+**目的**：单条太大就切短、并告诉模型切了多少；每次发请求前先量一遍总量，超了就丢中间的旧单元，留下最初的需求和最近几轮——目标永远在，现场永远在。
 
 **代码实例**：
 
 ```python
-TRUNCATE = 4000                # 单条输出截断上限（字符）
-CONTEXT_CHAR_LIMIT = 20000     # 字符是近似口径（中文≈1 字 1 token、英文≈4 字符 1 token，且含结构开销，偏保守）
+TRUNCATE = 4000                # 层①：单条预览/截断长度（字符）
+EXTERNALIZE_AT = 8000          # 层③：外置阈值（应 ≥ TRUNCATE；零损失版可取 = TRUNCATE）
+ARTIFACT_DIR = "artifacts"     # 层③：外置文件目录（持久保留，模型可用代码读回）
+CONTEXT_CHAR_LIMIT = 20000     # 层②：messages 总字符软线
+                               # 字符是近似口径（中文≈1 字 1 token、英文≈4 字符 1 token，含结构开销、偏保守）
                                # 阈值 ≈ 窗口 × 60% − 输出预留；生产上用 tokenizer 精算替代 len(str(m))
-KEEP_UNITS = 4                 # 超限后保留：首单元 + 最近 N 个单元
+KEEP_UNITS = 4                 # 层②：超限后保留首单元 + 最近 N 个单元
+WINDOW_TOKENS = 131072         # 层⑤：模型窗口（token，128K）
+COMPACT_KEEP_TOKENS = 15000    # 层④：OpenCode keep.tokens 默认——摘要旁保留的最近原文量
+COMPACT_BUFFER = 0.15          # 层④：OpenCode buffer 默认——窗口留 15% 空闲，用到 85% 触发压缩
 
-# 防线①：截断透明化（工具执行处）
-if len(out) > TRUNCATE:
-    out = out[:TRUNCATE] + f"\n...[输出已截断：共 {len(out)} 字符，仅显示前 {TRUNCATE} 字符]"
+# ══ 第一站：工具执行处（内容出生时）—— 层③外置 → 层①截断 ══
+# 先保信息（落盘），保不住的才截断——顺序不可反，外置判断必须在前
+# （位于 run_python 内，call_id = 本次 tool_call 的 id，由调用方传入）
+raw_len = len(out)
+if raw_len > EXTERNALIZE_AT:
+    # 层③外置引用：按 call_id 命名落盘——文件与调用一一对应、永不撞名，审计可追溯
+    os.makedirs(ARTIFACT_DIR, exist_ok=True)
+    fpath = os.path.join(ARTIFACT_DIR, f"tool_out_{call_id}.txt")
+    with open(fpath, "w", encoding="utf-8") as f:
+        f.write(out)
+    out = (f"[输出已外置] 共 {raw_len} 字符，全文已存入 {fpath}；"
+           f"需要完整内容时用代码读取该文件。\n前 {TRUNCATE} 字符预览：\n" + out[:TRUNCATE])
+elif raw_len > TRUNCATE:
+    # 层①截断透明化：截掉的部分永久丢失，只用于未达外置阈值的中短输出
+    out = out[:TRUNCATE] + f"\n...[输出已截断：共 {raw_len} 字符，仅显示前 {TRUNCATE} 字符]"
+
+# ══ 第二站：每次请求前（出发时）—— 层②裁剪 → 层④摘要 → 层⑤硬线 ══
 
 def message_units(messages):
-    """单元 = assistant(tool_calls) 开启 + 其后连续的 tool 回填（并行多条 tool 整体并入）；
+    """层②切单元：单元 = assistant(tool_calls) 开启 + 其后连续的 tool 回填（并行多条 tool 整体并入）；
     开头连续的 system / user 前缀强制并入首单元，保证目标消息永不被裁。"""
     units, cur = [], []
     for m in messages:
@@ -649,6 +689,7 @@ def message_units(messages):
     return units
 
 def guard_context(messages):
+    """层②总量裁剪：超软线时丢中间旧单元，留首单元（目标）+ 最近 N 个单元（现场）。"""
     total = sum(len(str(m)) for m in messages)
     if total <= CONTEXT_CHAR_LIMIT:
         return messages
@@ -666,13 +707,65 @@ def guard_context(messages):
         kept = head + [{"role": "user",
                         "content": f"[上下文护栏：中间 {len(messages) - len(kept)} 条旧消息已省略]"}] + rest
     return kept
+
+def estimate_tokens(messages):
+    """字符近似 token（约 2 字符 1 token 的保守口径；生产上用 tokenizer 精算）。"""
+    return sum(len(str(m)) for m in messages) // 2
+
+def compact(messages):
+    """层④摘要压缩（OpenCode compaction 语义）：用到窗口 85% 时，把中间历史交给模型
+    压成四节状态摘要（目标/已完成/卡点/下一步），留首单元 + 最近 15k 原文在摘要旁边。"""
+    if estimate_tokens(messages) <= WINDOW_TOKENS * (1 - COMPACT_BUFFER):
+        return messages                          # 还有空闲，不压
+    units = message_units(messages)
+    if len(units) < 3:
+        return messages                          # 没有可压缩的中间段
+    kept_tail, budget = [], COMPACT_KEEP_TOKENS
+    for k, u in enumerate(reversed(units[1:])):  # 尾部从后往前凑保留预算
+        cost = estimate_tokens(u)
+        if k > 0 and cost > budget:
+            break                                # 预算不够；但最近一个单元无论如何保留（现场不能丢）
+        kept_tail.insert(0, u)
+        budget -= cost
+    middle = units[1:len(units) - len(kept_tail)]
+    if not middle:
+        return messages
+    flat = "\n\n".join(str(m) for u in middle for m in u)
+    resp = post_with_retry({"model": MODEL, "messages": [{"role": "user", "content": (
+        "把下面的对话历史压缩成交接摘要，按四节输出："
+        "## Objective（目标与要求）、## Done（已完成与进行中）、"
+        "## Blockers（卡点）、## Next Move（下一步）。只输出摘要本身。\n\n" + flat)}]})
+    summary = resp.json()["choices"][0]["message"]["content"]
+    placeholder = [{"role": "user", "content": f"[历史已压缩，以下为摘要]\n{summary}"}]
+    return units[0] + placeholder + [m for u in kept_tail for m in u]
+
+def guard_window(messages):
+    """层⑤硬线：发送前检查，超窗口直接明确报错，不发注定失败的请求。"""
+    total = estimate_tokens(messages)
+    if total > WINDOW_TOKENS:
+        raise RuntimeError(
+            f"上下文约 {total} token，超过窗口上限 {WINDOW_TOKENS}，请精简输入或新开会话")
+
+# 请求层的 too-long 兜底（OpenCode 规则）：400 且报文含 context length / too long
+# → payload["messages"] = compact(...) 压缩重试一次 → 再拒 → 上抛报错
+#   （Limits 表原文：retried once, a second rejection is returned as an error）
+
+# ══ 完整调用链（按业务真实顺序，成本从低到高）══
+# 工具执行处：层③外置 → 层①截断              （已实现）
+# 请求前：    层②裁剪 → 层④摘要 → 层⑤硬线    （全部实现，超线才压）
+#   messages = guard_context(messages)   # 层② ✅
+#   messages = compact(messages)         # 层④ ✅（85% 触发；实测 1355 → 728 token）
+#   guard_window(messages)               # 层⑤ ✅（不满足则抛错）
 ```
 
 **说明**：
 
-1. **截断必须带标记**：无声截断会让模型把片段当成全部、基于残缺信息编造；追加 `[输出已截断：共 X 字符]` 后，"信息被切掉"变成模型可感知的边界——模型知道下面还有，才会主动改进取数策略，而不是硬啃截断后的片段。
-2. **裁剪按单元不按条，且要复检**：`assistant(tool_calls)` 和它的 `tool` 回填必须同进同出（含一个 assistant 并行调多个工具的情形），拆散会留下孤儿 tool 消息、破坏 id 配对（**不变量②**）——`message_units` 把配对绑成整体再丢弃，**配对完整性优先于压缩率**；system / user 前缀并入首单元永远保留。一次裁完必须**复检**是否达标，不达标继续收紧保留窗口——裁到极限（只剩首单元）仍超限时，说明阈值小于单个单元峰值（参数不自洽），裁剪已无能为力，需摘要压缩或报错接手。
-3. **裁剪会打断提示词缓存**：缓存按**前缀**命中，从中间删单元后，后续请求的前缀与已缓存前缀分叉，命中率断崖下跌，实际成本可能不降反升。因此手段有优先级：先靠防线①（输出截断）、分页取数、大结果落盘只回引用路径来控长度；**"删中间历史"是最后手段**——且要一次删够、留足余量，避免每轮在阈值附近反复触发裁剪、缓存连续失效。
+1. **截断要告诉模型切了多少**。不吭声地切，模型会把剩下的片段当成全部，开始编；带上 `[输出已截断：共 X 字符]`，它就知道下面还有，会改用更精准的取数方式，而不是硬啃半截。
+2. **裁剪按单元不按条**。`assistant(tool_calls)` 和它的 `tool` 回填必须同进同出，一个 assistant 并行调多个工具时也一样，拆散就会留下孤儿 tool 消息、破坏 id 配对（不变量②）。所以先用 `message_units` 把配对绑成整体再丢，配对完整比压缩率重要。system / user 前缀并进首单元，永远不裁。裁一次还要复检，不够就继续收紧；裁到只剩首单元还超，说明阈值比单个单元还小（参数配错了），这时候裁剪管不了，得靠摘要和报错接手。
+3. **裁剪会打断提示词缓存**。缓存按前缀命中，从中间删掉一段，后面的请求就对不上了，命中率掉下来，成本反而可能涨。所以顺序是：先靠截断、分页取数、大结果落盘只回路径这些手段控长度，删中间历史是最后手段；真要删就一次删够，别每轮都在阈值边上反复折腾，把缓存反复打失效。
+4. **外置优先于截断**。截断丢掉的就没了，外置只是把体积换成引用，全文在盘上，模型要用代码读回来，信息一点不丢。真实智能体碰到大输出都是"存文件给路径"，截断只当外置阈值内的兜底。合成实测过：16830 字符的输出外置后，回填消息只剩 629 字符，盘上文件完整。
+5. **压缩照 OpenCode 的规矩来**。用到窗口 85% 才压（`buffer` 留 15% 空闲），压的时候中间段交给模型写成四节摘要（目标 / 已完成 / 卡点 / 下一步），最近 15k 原文原样留在摘要旁边（`keep.tokens`），首单元不动。这个摘要的写法有讲究——OpenCode 文档原话说它是"让另一个 agent 能接棒"的结构，也就是前面讲的交接包。压缩有损，官方原话 "Compaction is lossy"。合成实测一轮：1355 token 压到 728，首单元和最近单元都保住了原文。
+6. **硬线带恢复规则**。发送前 `guard_window` 先拦一道，把 API 难懂的 400 提前变成能读的提示；真被服务端以"太长"拒绝时，按 OpenCode 的规则压缩一次重试，再拒就报错返回（Limits 表原文：retried once, a second rejection is returned as an error），不无限重试。
 
 ### 4.3 请求护栏 —— 超时与重试
 
