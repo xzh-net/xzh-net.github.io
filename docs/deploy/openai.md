@@ -29,9 +29,9 @@ OpenAI亲手打开了潘多拉的盒子，然后花十年时间，试图成为�
 
 ### 2.2 对话流程示例：一次完整 28 轮交互
 
-**步骤 1｜第一次请求 —— 入参：构造 `user` + 完整请求；出参：`assistant` 返回（第一次 tool_calls）**
+**步骤 1：第一次请求**（入参：构造 `user` 消息 + 完整请求；出参：`assistant` 第一次返回 `tool_calls`）
 
-**入参 ①｜构造 `user` 消息（你自己拼的，messages 的起点）**
+**入参①：构造 `user` 消息**（你自己拼的，messages 的起点）
 
 ```json
 [
@@ -42,7 +42,7 @@ OpenAI亲手打开了潘多拉的盒子，然后花十年时间，试图成为�
 ]
 ```
 
-**入参 ②｜完整请求（4 个请求头 + body 三个顶层字段，把上面的 messages 放进去）**
+**入参②：完整请求**（4 个请求头 + body 三个顶层字段，把上面的 messages 放进去）
 
 ```jsonc
 POST https://opencode.ai/inference/go/openai/v1/chat/completions
@@ -74,7 +74,7 @@ User-Agent: my-coding-agent/1.0
 }
 ```
 
-出参（角色：**assistant**，`finish_reason="tool_calls"`）：
+出参（角色 `assistant`，`finish_reason="tool_calls"`）：
 
 ```jsonc
 {
@@ -106,7 +106,7 @@ User-Agent: my-coding-agent/1.0
 }
 ```
 
-**步骤 2｜本地执行 → 回填 —— 入参：解析 arguments + 真执行；出参：`tool` 消息（纯本地，不发请求）**
+**步骤 2：本地执行并回填**（入参：解析 `arguments` + 真执行；出参：`tool` 消息，纯本地不发请求）
 
 入参（两步）：
 
@@ -129,7 +129,7 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 >
 > OpenAI 格式**没有 `is_error` 字段**（那是 Anthropic 的写法）：执行失败时把 `[stderr] + Traceback...` 直接拼进 `content` 即可——本例 6 次失败全靠它触发模型自纠。
 
-**步骤 3｜第二次请求 —— 入参：3 条 messages 的完整请求；出参：`assistant` 返回（第二次 tool_calls）**
+**步骤 3：第二次请求**（入参：3 条 messages 的完整请求；出参：`assistant` 第二次返回 `tool_calls`）
 
 完整入参（请求头与步骤 1 完全相同；`model`/`tools` 每轮必带、同步骤 1）：
 
@@ -162,7 +162,7 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 }
 ```
 
-出参（角色：**assistant**，仍是 `tool_calls`——模型看到上一轮乱码，这轮主动换编码方案）：
+出参（角色 `assistant`，仍是 `tool_calls`——看到上一轮乱码，模型这轮主动换了编码方案）：
 
 ```jsonc
 {
@@ -188,9 +188,9 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 }
 ```
 
-> `prompt_tokens` 从 361 → 1015：**messages 变长，每轮入参都更贵**，这是循环的代价。
+> `prompt_tokens` 从 361 涨到 1015——messages 变长，每轮入参都更贵，这就是循环的成本。
 
-**步骤 4｜第 2–27 轮的往返：重复「步骤 2 + 步骤 3」（省略）**
+**步骤 4：第 2–27 轮的往返**（重复"步骤 2 + 步骤 3"，此处省略）
 
 入参 = 同步骤 3 的完整请求（`model`/`tools` 不变，messages 每轮变长）；出参 = 同步骤 3 的 `tool_calls`（直到第 28 轮变为 `stop`）。结构与上文完全相同，每轮固定新增 1 条 `assistant` + 1 条 `tool`：
 
@@ -203,7 +203,7 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 | 21–27 | 41–53 | tool_calls | hex 绕开控制台乱码、广告分类核对、落盘 |
 | **28** | **55** | **stop** | 收口（步骤 5 展开） |
 
-**步骤 5｜第 28 轮 —— 入参：55 条 messages 的完整请求；出参：`assistant` 最终答案（循环终止）**
+**步骤 5：第 28 轮**（入参：55 条 messages 的完整请求；出参：`assistant` 最终答案，循环终止）
 
 完整入参（请求头与步骤 1 完全相同）：messages 已有 **55 条**（结构示意，中间省略）：
 
@@ -220,7 +220,7 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 }
 ```
 
-出参（角色：**assistant**，`finish_reason="stop"`，**message 里没有 `tool_calls` 字段**）：
+出参（角色 `assistant`，`finish_reason="stop"`，message 里没有 `tool_calls` 字段）：
 
 ```jsonc
 {
@@ -240,9 +240,9 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 }
 ```
 
-客户端只需一行判定即结束：`if finish_reason != "tool_calls": print(content); break` —— 28 轮交互到此收口。
+客户端拿一行判定就能收工：`if finish_reason != "tool_calls": print(content); break`，28 轮到此结束。
 
-**全流程小结：消息 ↔ 角色 ↔ 产生者/消费者**
+**全流程小结：每种消息由谁产生、给谁消费**
 
 | 步骤 | 消息 | 角色 | 谁产生 | 谁消费 | 本例数量 |
 |---|---|---|---|---|---|
