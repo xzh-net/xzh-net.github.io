@@ -240,7 +240,18 @@ output = run_python(args["code"])                  # ② subprocess 真执行（
 }
 ```
 
-客户端拿一行判定就能收工：`if finish_reason != "tool_calls": print(content); break`，28 轮到此结束。
+客户端收口要按 `finish_reason` **正面分派**，别写成 `!= "tool_calls"` 一刀切——那样会把 `length`（撞了 max_tokens，content 是半句话）和 `content_filter`（content 可能为空）也当正常答案打印出来。严谨写法：
+
+```python
+if finish_reason == "stop":            # 正常说完 → 交给用户
+    print(content); break
+elif finish_reason == "tool_calls":    # 还有工具 → 执行回填，继续下一轮
+    ...
+else:                                   # length / content_filter / 未知值 → 异常终止
+    raise RuntimeError(f"非正常终止：finish_reason={finish_reason}")
+```
+
+本例 28 轮里只出现过 `tool_calls` 和 `stop`，简单判断没暴露问题——换个任务就会踩。28 轮到此结束。
 
 **全流程小结：每种消息由谁产生、给谁消费**
 
@@ -585,6 +596,7 @@ steps = 50                 # 最多走 50 步；配了才有闸，不配就没�
 BUDGET_TOKENS = 200000     # 累计 20 万 token 就收尾——任务级预算，业界常见做法
                            # （Claude Agent SDK 有现成的 max_budget_usd）
 deadline = time.time() + 600   # 单任务最长 600 秒，到点收尾
+used_tokens = 0                # 已花 token 累计（每轮把 usage 加进来）
 
 for round_no in range(1, steps + 1):
     need_wrapup = ((round_no == steps)               # 步数走完（收尾占最后一步，最多请求 steps 次）
@@ -593,9 +605,9 @@ for round_no in range(1, steps + 1):
 
     if need_wrapup:
         # 收尾：照 OpenCode 的语义，最后一步收走工具、要文字总结
-        messages = guard_context(messages)          # 收尾前先过一遍上下文体检
         messages.append({"role": "user",
                          "content": "已达处理上限（步骤/预算/时长），工具已停用。请基于已有信息直接给出总结回答，不要调用任何工具。"})
+        messages = guard_context(messages)          # 再做上下文体检——指令也纳入检查
         resp = post_with_retry({"model": MODEL, "tools": TOOLS,
                                 "tool_choice": "none", "messages": messages})
         print("----- 收尾总结 -----")
@@ -603,10 +615,13 @@ for round_no in range(1, steps + 1):
         break
 
     resp = post_with_retry({"model": MODEL, "tools": TOOLS, "messages": messages})
-    finish = resp.json()["choices"][0]["finish_reason"]
-    if finish != "tool_calls":
-        print("----- 最终回答 -----")               # 模型自己说完了，正常结束
-        print(resp.json()["choices"][0]["message"]["content"])
+    choice = resp.json()["choices"][0]
+    finish, tool_calls = choice["finish_reason"], choice["message"].get("tool_calls") or []
+    if finish not in ("tool_calls", "stop"):         # length / content_filter / 未知值
+        raise RuntimeError(f"非正常终止：finish_reason={finish}")   # 异常收口，不冒充答案
+    if finish == "stop" or not tool_calls:           # 正常收口（含"标了 tool_calls 却为空"的退化）
+        print("----- 最终回答 -----")
+        print(choice["message"].get("content"))
         break
 
     # ……执行 tool_calls → 累加 usage → 回填 tool 消息 → 上下文体检……
@@ -642,13 +657,12 @@ for round_no in range(1, steps + 1):
 TRUNCATE = 4000                # 层①：单条预览/截断长度（字符）
 EXTERNALIZE_AT = 8000          # 层③：外置阈值（应 ≥ TRUNCATE；零损失版可取 = TRUNCATE）
 ARTIFACT_DIR = "artifacts"     # 层③：外置文件目录（持久保留，模型可用代码读回）
-CONTEXT_CHAR_LIMIT = 20000     # 层②：messages 总字符软线
+CONTEXT_CHAR_LIMIT = 150000    # 层②：软线（字符）≈ 窗口 60%：131072 × 60% × 2 字符/token ≈ 15.7 万，留输出余量取 15 万
                                # 字符是近似口径（中文≈1 字 1 token、英文≈4 字符 1 token，含结构开销、偏保守）
-                               # 阈值 ≈ 窗口 × 60% − 输出预留；生产上用 tokenizer 精算替代 len(str(m))
+                               # 生产上用 tokenizer 精算替代 len(str(m))
 KEEP_UNITS = 4                 # 层②：超限后保留首单元 + 最近 N 个单元
 WINDOW_TOKENS = 131072         # 层⑤：模型窗口（token，128K）
 COMPACT_KEEP_TOKENS = 15000    # 层④：OpenCode keep.tokens 默认——摘要旁保留的最近原文量
-COMPACT_BUFFER = 0.15          # 层④：OpenCode buffer 默认——窗口留 15% 空闲，用到 85% 触发压缩
 
 # ══ 第一站：工具执行处（内容出生时）—— 层③外置 → 层①截断 ══
 # 先保信息（落盘），保不住的才截断——顺序不可反，外置判断必须在前
@@ -713,31 +727,25 @@ def estimate_tokens(messages):
     return sum(len(str(m)) for m in messages) // 2
 
 def compact(messages):
-    """层④摘要压缩（OpenCode compaction 语义）：用到窗口 85% 时，把中间历史交给模型
-    压成四节状态摘要（目标/已完成/卡点/下一步），留首单元 + 最近 15k 原文在摘要旁边。"""
-    if estimate_tokens(messages) <= WINDOW_TOKENS * (1 - COMPACT_BUFFER):
-        return messages                          # 还有空闲，不压
+    """层④摘要压缩：②裁不动时（首单元过大）接手——首单元 + 中间段一并进摘要，
+    目标写进 ## Objective（OpenCode 的摘要本身就承载目标），留最近尾部原文。"""
     units = message_units(messages)
-    if len(units) < 3:
-        return messages                          # 没有可压缩的中间段
     kept_tail, budget = [], COMPACT_KEEP_TOKENS
     for k, u in enumerate(reversed(units[1:])):  # 尾部从后往前凑保留预算
         cost = estimate_tokens(u)
         if k > 0 and cost > budget:
-            break                                # 预算不够；但最近一个单元无论如何保留（现场不能丢）
+            break                                # 预算不够；最近一个单元无论如何保留（现场不能丢）
         kept_tail.insert(0, u)
         budget -= cost
-    middle = units[1:len(units) - len(kept_tail)]
-    if not middle:
-        return messages
-    flat = "\n\n".join(str(m) for u in middle for m in u)
+    head_mid = units[:len(units) - len(kept_tail)]   # 首单元 + 中间段 → 全部进摘要
+    flat = "\n\n".join(str(m) for u in head_mid for m in u)
     resp = post_with_retry({"model": MODEL, "messages": [{"role": "user", "content": (
         "把下面的对话历史压缩成交接摘要，按四节输出："
         "## Objective（目标与要求）、## Done（已完成与进行中）、"
         "## Blockers（卡点）、## Next Move（下一步）。只输出摘要本身。\n\n" + flat)}]})
     summary = resp.json()["choices"][0]["message"]["content"]
     placeholder = [{"role": "user", "content": f"[历史已压缩，以下为摘要]\n{summary}"}]
-    return units[0] + placeholder + [m for u in kept_tail for m in u]
+    return placeholder + [m for u in kept_tail for m in u]
 
 def guard_window(messages):
     """层⑤硬线：发送前检查，超窗口直接明确报错，不发注定失败的请求。"""
@@ -746,25 +754,31 @@ def guard_window(messages):
         raise RuntimeError(
             f"上下文约 {total} token，超过窗口上限 {WINDOW_TOKENS}，请精简输入或新开会话")
 
+def prepare(messages):
+    """请求前三连：层②裁剪 → 裁不动才层④压缩 → 层⑤硬线检查。"""
+    messages = guard_context(messages)
+    if sum(len(str(m)) for m in messages) > CONTEXT_CHAR_LIMIT:
+        messages = compact(messages)   # ②裁到只剩首单元仍超软线 → 首单元一并压进摘要
+    guard_window(messages)
+    return messages
+
 # 请求层的 too-long 兜底（OpenCode 规则）：400 且报文含 context length / too long
 # → payload["messages"] = compact(...) 压缩重试一次 → 再拒 → 上抛报错
 #   （Limits 表原文：retried once, a second rejection is returned as an error）
 
 # ══ 完整调用链（按业务真实顺序，成本从低到高）══
 # 工具执行处：层③外置 → 层①截断              （已实现）
-# 请求前：    层②裁剪 → 层④摘要 → 层⑤硬线    （全部实现，超线才压）
-#   messages = guard_context(messages)   # 层② ✅
-#   messages = compact(messages)         # 层④ ✅（85% 触发；实测 1355 → 728 token）
-#   guard_window(messages)               # 层⑤ ✅（不满足则抛错）
+# 请求前：    prepare = 层②裁剪 → 层④压缩（②裁不动才触发）→ 层⑤硬线
+#   messages = prepare(messages)   # 三连全实现；层④实测 1322 → 702 token
 ```
 
 **说明**：
 
 1. **截断要告诉模型切了多少**。不吭声地切，模型会把剩下的片段当成全部，开始编；带上 `[输出已截断：共 X 字符]`，它就知道下面还有，会改用更精准的取数方式，而不是硬啃半截。
-2. **裁剪按单元不按条**。`assistant(tool_calls)` 和它的 `tool` 回填必须同进同出，一个 assistant 并行调多个工具时也一样，拆散就会留下孤儿 tool 消息、破坏 id 配对（不变量②）。所以先用 `message_units` 把配对绑成整体再丢，配对完整比压缩率重要。system / user 前缀并进首单元，永远不裁。裁一次还要复检，不够就继续收紧；裁到只剩首单元还超，说明阈值比单个单元还小（参数配错了），这时候裁剪管不了，得靠摘要和报错接手。
+2. **裁剪按单元不按条**。`assistant(tool_calls)` 和它的 `tool` 回填必须同进同出，一个 assistant 并行调多个工具时也一样，拆散就会留下孤儿 tool 消息、破坏 id 配对（不变量②）。所以先用 `message_units` 把配对绑成整体再丢，配对完整比压缩率重要。system / user 前缀并进首单元，裁剪阶段永远不动。裁一次还要复检，不够就继续收紧；裁到只剩首单元还超软线，说明首单元本身就过大——层④这时接手，把首单元也压进摘要（目标进 `## Objective`）；压完仍超窗口才轮到层⑤报错。
 3. **裁剪会打断提示词缓存**。缓存按前缀命中，从中间删掉一段，后面的请求就对不上了，命中率掉下来，成本反而可能涨。所以顺序是：先靠截断、分页取数、大结果落盘只回路径这些手段控长度，删中间历史是最后手段；真要删就一次删够，别每轮都在阈值边上反复折腾，把缓存反复打失效。
 4. **外置优先于截断**。截断丢掉的就没了，外置只是把体积换成引用，全文在盘上，模型要用代码读回来，信息一点不丢。真实智能体碰到大输出都是"存文件给路径"，截断只当外置阈值内的兜底。合成实测过：16830 字符的输出外置后，回填消息只剩 629 字符，盘上文件完整。
-5. **压缩照 OpenCode 的规矩来**。用到窗口 85% 才压（`buffer` 留 15% 空闲），压的时候中间段交给模型写成四节摘要（目标 / 已完成 / 卡点 / 下一步），最近 15k 原文原样留在摘要旁边（`keep.tokens`），首单元不动。这个摘要的写法有讲究——OpenCode 文档原话说它是"让另一个 agent 能接棒"的结构，也就是前面讲的交接包。压缩有损，官方原话 "Compaction is lossy"。合成实测一轮：1355 token 压到 728，首单元和最近单元都保住了原文。
+5. **压缩照 OpenCode 的规矩，触发点按自己的阶梯改**。OpenCode 没有层②，用"窗口用到 85%"直接触发压缩；我们前面有层②挡着，改成"**裁剪失败才压缩**"（裁完仍超软线 = 首单元过大）——首单元这次也进摘要，目标写进 `## Objective`，因为 OpenCode 的摘要本来就承载目标。照抄的部分：最近 15k 原文留在摘要旁边（`keep.tokens`）、四节结构、有损（官方原话 "Compaction is lossy"）。
 6. **硬线带恢复规则**。发送前 `guard_window` 先拦一道，把 API 难懂的 400 提前变成能读的提示；真被服务端以"太长"拒绝时，按 OpenCode 的规则压缩一次重试，再拒就报错返回（Limits 表原文：retried once, a second rejection is returned as an error），不无限重试。
 
 ### 4.3 请求护栏 —— 超时与重试
@@ -809,5 +823,53 @@ def post_with_retry(payload):
 1. **必须区分"可重试"与"不可重试"**：超时、连接错误、429、5xx 是瞬时故障，重试有意义；其余 4xx（400 参数错、401 密钥失效、403 无权限）是**请求本身的问题**——重试一百次结果也一样，还白白消耗重试额度，所以立即 `raise`。实测：密钥过期返回 401，护栏在第 1 次尝试内直接失败、0 次重试。
 2. **指数退避而不是固定间隔**：等待 1s → 2s → 4s 逐次翻倍——服务端故障时密集重试等于落井下石（放大对方压力，也放大自己的失败率）；退避给故障恢复留出时间，让重试节奏迅速稀释。（更完备的实现还会叠加随机抖动，避免多个客户端同时重试形成同步踩踏。）
 3. **耗尽后明确上抛**：`RuntimeError` 带着"重试了几次、最后一次是什么错"抛给上层——循环护栏的收尾逻辑或人可以据此决策，而不是静默卡死。
+
+### 4.4 工具执行护栏 —— 沙箱与输出控制
+
+**场景**：模型生成的代码是**不可信输入**——它跑起来和你的脚本同权：`os.environ` 一句话就能读走 shell 里的密钥，读到就会 print 进输出、进上下文、进日志；代码里起一堆子进程（curl、后台脚本），超时只杀了直接爹，孙进程全留下来变僵尸；输出那半边（截断、外置）已经在 4.2 管住了，这里管**执行本身**。
+
+**办法**：三个属性——`SAFE_ENV`（环境变量白名单）、`TOOL_TIMEOUT`（单次执行超时，到点**连进程树一起杀**）、输出上限（`TRUNCATE` / `EXTERNALIZE_AT`，复用 4.2）。参照 OpenCode：它的 shell 工具默认两分钟前台超时、超时可配，且**不做硬沙箱**——文档原话是 shell 拥有"宿主的文件系统、进程和网络权限"，靠权限规则收紧。
+
+**目的**：密钥进不了子进程，超时不留僵尸进程，输出有界。
+
+**代码实例**：
+
+```python
+# 环境白名单：子进程只拿必需变量，防模型代码读走 shell 里的密钥
+SAFE_ENV_KEYS = ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT",
+                 "PYTHONIOENCODING", "LANG", "LC_ALL", "HOME", "USERPROFILE"]
+SAFE_ENV = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
+
+def _kill_tree(proc):
+    """超时后连子孙进程一起杀——timeout 只杀直接子进程，孙进程会变僵尸。"""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True)
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+# run_python 的执行段（其余截断/外置逻辑见 4.2）：
+popen = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+             text=True, encoding="utf-8", errors="replace", env=SAFE_ENV)
+if sys.platform != "win32":
+    popen["start_new_session"] = True        # POSIX：独立进程组，便于整树杀
+p = subprocess.Popen([sys.executable, path], **popen)
+try:
+    stdout, stderr = p.communicate(timeout=TOOL_TIMEOUT)
+except subprocess.TimeoutExpired:
+    _kill_tree(p)                            # 连子孙一起终止，不留僵尸
+    p.wait(timeout=5)
+    return f"执行超时({TOOL_TIMEOUT}s，已连子进程一起终止)", True
+```
+
+**说明**：
+
+1. **"沙箱"这个词得拆开**。OpenCode 官方就没做硬隔离——它的模型是"给全权 + 权限规则收紧"（allow/ask/deny）。容器级隔离是另一档的事。我们这层是进程级 containment：防得住泄密和僵尸，防不住恶意代码乱写文件——那要靠 4.6 的权限门，或者真正的容器。
+2. **超时必须杀整棵树**。`subprocess.run(timeout=)` 只杀直接子进程，模型起的孙进程会原样留下。Windows 用 `taskkill /F /T` 连子孙一起端，POSIX 先 `start_new_session` 再 `killpg`。实测过：超时后读孙进程 pid 查 `tasklist`，确认已死。
+3. **环境变量是隐蔽的泄密通道**。子进程默认继承全部环境，shell 里的 API key 用 `os.environ` 一句话就能拿到，还能 print 进输出——输出是要进上下文和日志的。白名单只放必需的，项目需要什么再往 `SAFE_ENV_KEYS` 里加。
+4. 输出控制（截断标记、外置落盘）在 4.2 已实现，这里不重复——4.4 只管执行本身。
 
 <!-- 后续新增参数追加于此 -->
